@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>野球フォーム自動解析</title>
+<style>
+:root{--bg:#F1F3EA;--panel:#E3E8DA;--line:#C3CDB9;--ink:#14261E;--sub:#4C6657;--mark:#D8352A;--on:#14261E;--onink:#F1F3EA;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root{--bg:#10201A;--panel:#183027;--line:#2C4A3D;--ink:#EEF0E4;--sub:#9DB5A6;--mark:#FF5A4D;--on:#EEF0E4;--onink:#10201A}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Hiragino Sans","Hiragino Kaku Gothic ProN",system-ui,sans-serif;line-height:1.6;max-width:760px;margin-inline:auto;padding:12px 14px 32px}
+h1{font-size:1.15rem;margin:4px 0 10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+button,select,.btn{font:inherit;color:var(--ink);background:var(--panel);border:1.5px solid var(--line);border-radius:10px;padding:9px 13px;min-height:42px;cursor:pointer}
+button:focus-visible,select:focus-visible,.btn:focus-visible,input:focus-visible{outline:3px solid var(--mark);outline-offset:2px}
+button[aria-pressed="true"],.go{background:var(--on);color:var(--onink);border-color:var(--on)}
+.btn input{display:none}
+#stage{position:relative;background:#000;border-radius:8px;overflow:hidden;min-height:180px}
+#v{display:block;width:100%;height:auto;max-height:62vh;margin:auto}
+#c{position:absolute;left:0;top:0;pointer-events:none}
+#bar{width:100%;accent-color:var(--mark)}
+.time{font-variant-numeric:tabular-nums;color:var(--sub)}
+.note{color:var(--sub);font-size:.92rem;margin:6px 0}
+#msg{background:var(--panel);border-left:4px solid var(--mark);border-radius:6px;padding:8px 12px}
+#metrics{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;margin:10px 0}
+#metrics div{display:flex;justify-content:space-between;border-bottom:1px solid var(--line);padding:3px 0}
+#metrics b{font-variant-numeric:tabular-nums}
+label.chk{display:flex;gap:6px;align-items:center;color:var(--sub)}
+</style>
+</head>
+<body>
+<h1>野球フォーム自動解析</h1>
+<p id="msg">AIを準備しています…</p>
+
+<div class="row" role="group" aria-label="見たいプレー">
+  <button data-mode="pitch" aria-pressed="true">投手</button>
+  <button data-mode="bat" aria-pressed="false">打撃</button>
+  <button data-mode="field" aria-pressed="false">守備</button>
+</div>
+
+<div id="stage"><video id="v" playsinline muted></video><canvas id="c"></canvas></div>
+<input id="bar" type="range" min="0" max="1" step="0.001" value="0" aria-label="再生位置">
+
+<div class="row">
+  <label class="btn">動画を選ぶ<input id="file" type="file" accept="video/*"></label>
+  <button id="run" class="go">解析する</button>
+  <button id="stop">止める</button>
+  <select id="afps" aria-label="解析の細かさ">
+    <option value="15">解析15コマ/秒</option>
+    <option value="30" selected>解析30コマ/秒</option>
+    <option value="60">解析60コマ/秒</option>
+  </select>
+</div>
+<div class="row">
+  <button id="back">◀ 1コマ</button>
+  <button id="play">再生</button>
+  <button id="fwd">1コマ ▶</button>
+  <button data-rate="0.25" aria-pressed="false">0.25倍</button>
+  <button data-rate="0.5" aria-pressed="false">0.5倍</button>
+  <button data-rate="1" aria-pressed="true">等倍</button>
+  <span class="time" id="time"></span>
+</div>
+<label class="chk"><input type="checkbox" id="full"> 手首の軌跡を最後まで表示する</label>
+
+<div id="metrics"></div>
+<p class="note">動画は端末の中だけで処理され、外部には送られません。関節が隠れるコマや服装によっては、検出がずれることがあります。</p>
+
+<script type="module">
+import {PoseLandmarker,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+const $=s=>document.querySelector(s);
+const v=$('#v'),c=$('#c'),ctx=c.getContext('2d');
+let pose=null,data=[],mode='pitch',busy=false,stopFlag=false,aFps=30;
+const CONN=PoseLandmarker.POSE_CONNECTIONS;
+const msg=s=>$('#msg').textContent=s;
+
+async function init(){
+  const fs=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  for(const d of ['GPU','CPU']){
+    try{
+      pose=await PoseLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",delegate:d},runningMode:"IMAGE",numPoses:1});
+      msg('準備ができました。動画を選んで「解析する」を押してください。');return;
+    }catch(e){}
+  }
+  msg('AIモデルを読み込めませんでした。ネット接続を確認して、ページを開き直してください。');
+}
+init();
+
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll('[data-mode]').forEach(x=>x.setAttribute('aria-pressed',x===b))});
+document.querySelectorAll('[data-rate]').forEach(b=>b.onclick=()=>{v.playbackRate=+b.dataset.rate;document.querySelectorAll('[data-rate]').forEach(x=>x.setAttribute('aria-pressed',x===b))});
+$('#afps').onchange=e=>aFps=+e.target.value;
+$('#file').onchange=e=>{const f=e.target.files[0];if(!f)return;v.src=URL.createObjectURL(f);data=[];msg('動画を読み込みました。「解析する」を押してください。')};
+v.onloadedmetadata=()=>{$('#bar').max=v.duration;fit()};
+function fit(){const d=devicePixelRatio||1;c.style.width=v.clientWidth+'px';c.style.height=v.clientHeight+'px';c.width=v.clientWidth*d;c.height=v.clientHeight*d;c.style.top=v.offsetTop+'px';c.style.left=v.offsetLeft+'px'}
+new ResizeObserver(fit).observe(v);
+$('#play').onclick=()=>{v.paused?v.play():v.pause()};
+v.onplay=()=>$('#play').textContent='停止';v.onpause=()=>$('#play').textContent='再生';
+const step=d=>{v.pause();v.currentTime=Math.max(0,Math.min(v.duration||0,v.currentTime+d/aFps))};
+$('#back').onclick=()=>step(-1);$('#fwd').onclick=()=>step(1);
+$('#bar').oninput=e=>{v.pause();v.currentTime=+e.target.value};
+$('#stop').onclick=()=>{stopFlag=true};
+function seek(t){return new Promise(r=>{if(Math.abs(v.currentTime-t)<1e-4)return r();const f=()=>{v.removeEventListener('seeked',f);r()};v.addEventListener('seeked',f);v.currentTime=t})}
+
+$('#run').onclick=async()=>{
+  if(!pose)return msg('AIの準備ができていません。少し待ってからもう一度押してください。');
+  if(!v.duration||busy)return msg('先に動画を選んでください。');
+  busy=true;stopFlag=false;data=[];v.pause();
+  const stp=1/aFps,n=Math.min(Math.floor(v.duration/stp)+1,900);
+  for(let i=0;i<n&&!stopFlag;i++){
+    const t=Math.min(i*stp,v.duration-0.001);
+    await seek(t);
+    const r=pose.detect(v);
+    data.push({t,lm:r.landmarks[0]||null});
+    msg('解析中… '+(i+1)+' / '+n);
+  }
+  busy=false;await seek(0);
+  const ok=data.filter(d=>d.lm).length;
+  msg(stopFlag?'停止しました。':ok?'解析が終わりました。バーを動かして確認できます。':'人の体を検出できませんでした。全身が映る動画でお試しください。');
+};
+
+const idx=()=>Math.max(0,Math.min(data.length-1,Math.round(v.currentTime*aFps)));
+function loop(){
+  const w=c.width,h=c.height,d=devicePixelRatio||1,vw=v.videoWidth||1,vh=v.videoHeight||1;
+  ctx.clearRect(0,0,w,h);ctx.lineWidth=2.5*d;ctx.lineCap='round';ctx.font=(14*d)+'px sans-serif';
+  const i=data.length?idx():-1,cur=i>=0?data[i].lm:null;
+  const P=(p)=>[p.x*w,p.y*h],K=(p)=>[p.x*vw,p.y*vh];
+  // wrist trails
+  if(i>=0){
+    const end=$('#full').checked?data.length-1:i;
+    [[16,'#5BD6FF'],[15,'#FFD84D']].forEach(([k,col])=>{
+      ctx.strokeStyle=col;ctx.beginPath();let st=false;
+      for(let j=0;j<=end;j++){const l=data[j].lm;if(!l){st=false;continue}const q=P(l[k]);st?ctx.lineTo(...q):ctx.moveTo(...q);st=true}
+      ctx.stroke();
+    });
+  }
+  const M=[];
+  if(cur){
+    ctx.strokeStyle='rgba(238,240,228,.85)';
+    CONN.forEach(({start,end})=>{ctx.beginPath();ctx.moveTo(...P(cur[start]));ctx.lineTo(...P(cur[end]));ctx.stroke()});
+    ctx.fillStyle='#FF5A4D';[11,12,13,14,15,16,23,24,25,26,27,28].forEach(k=>{ctx.beginPath();ctx.arc(...P(cur[k]),4*d,0,7);ctx.fill()});
+    const ang=(a,b,e)=>{const A=K(cur[a]),B=K(cur[b]),E=K(cur[e]);let x=Math.abs(Math.atan2(A[1]-B[1],A[0]-B[0])-Math.atan2(E[1]-B[1],E[0]-B[0]))*180/Math.PI;return x>180?360-x:x};
+    const tilt=(a,b)=>{const A=K(cur[a]),B=K(cur[b]);let x=Math.atan2(B[1]-A[1],B[0]-A[0])*180/Math.PI;if(x>90)x-=180;if(x<-90)x+=180;return x};
+    const mid=(a,b)=>[(cur[a].x+cur[b].x)/2*vw,(cur[a].y+cur[b].y)/2*vh];
+    const sh=mid(11,12),hp=mid(23,24);
+    const lean=Math.abs(Math.atan2(sh[0]-hp[0],hp[1]-sh[1])*180/Math.PI);
+    const el=[['右ひじ',12,14,16],['左ひじ',11,13,15]].map(([n,a,b,e])=>[n,ang(a,b,e),b]);
+    const kn=[['右ひざ',24,26,28],['左ひざ',23,25,27]].map(([n,a,b,e])=>[n,ang(a,b,e),b]);
+    const shT=tilt(11,12),hpT=tilt(23,24);
+    const show=mode==='pitch'?[...el,...kn]:mode==='bat'?el:kn;
+    ctx.fillStyle='#fff';show.forEach(([n,a,b])=>ctx.fillText(a.toFixed(0)+'°',P(cur[b])[0]+8*d,P(cur[b])[1]-8*d));
+    if(mode!=='field'){ // shoulder & hip lines
+      [[11,12,'#5BD6FF'],[23,24,'#FFD84D']].forEach(([a,b,col])=>{ctx.strokeStyle=col;ctx.lineWidth=4*d;ctx.beginPath();ctx.moveTo(...P(cur[a]));ctx.lineTo(...P(cur[b]));ctx.stroke()});
+    }
+    el.concat(kn).forEach(([n,a])=>{if(show.some(s=>s[0]===n))M.push([n+'の角度',a.toFixed(0)+'°'])});
+    if(mode!=='field'){M.push(['肩ラインの傾き',shT.toFixed(0)+'°'],['腰ラインの傾き',hpT.toFixed(0)+'°'],['肩と腰のねじれ差',(shT-hpT).toFixed(0)+'°'])}
+    M.push(['体の前傾',lean.toFixed(0)+'°']);
+  }
+  $('#metrics').innerHTML=M.map(([a,b])=>'<div><span>'+a+'</span><b>'+b+'</b></div>').join('');
+  $('#time').textContent=v.currentTime.toFixed(2)+' / '+(v.duration||0).toFixed(2)+' 秒';
+  if(document.activeElement!==$('#bar'))$('#bar').value=v.currentTime;
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
